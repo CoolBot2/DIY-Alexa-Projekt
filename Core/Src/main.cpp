@@ -32,6 +32,7 @@
 #include "mfcc.h"
 #include "kws.h"
 #include "arm_math.h"
+#include "adaptive_threshold.h"
 
 //konstanten
 const int I2S_BUF_SIZE = 1000;
@@ -82,7 +83,7 @@ KWS* kws=new KWS();
 
 LCD_HandleTypeDef Display;
 
-
+AdaptiveThreshold thresholder;
 
 
 
@@ -211,6 +212,8 @@ void processHalfBuffer(uint16_t* buf)
             }
         }
     }
+    //Erweiterung 3:
+    thresholder.processFrame(mergedFrame, I2S_BUF_SIZE/4);
 }
 
 
@@ -368,6 +371,9 @@ int main(void)
 	  int leds = round( peak / 5000);             // 0…10 LEDs   1500
 
 	  bar.setnleds(leds);
+
+/*
+	  //original version
 	  if (systemState == STATE_IDLE && !lockForever) {
 
 	      if (peak > CLAPTHRESHHOLD) {
@@ -379,11 +385,36 @@ int main(void)
 			   	HAL_UART_Transmit(&huart3, (uint8_t*)("CLap \r\n"), strlen("CLAP \r\n"), HAL_MAX_DELAY);
 	      }
 	  }
+*/
+	  //Erweiterung 3"
+	  if (systemState == STATE_IDLE && !lockForever) {
+	          // Get the current, dynamically calculated clap threshold.
+	          uint32_t currentClapThreshold = thresholder.getClapThreshold();
+	          if ((uint32_t)peak  > currentClapThreshold) {
+	              systemState = STATE_LISTENING;
+	              clapTime = HAL_GetTick();
+	              LCD_Print(&Display, "Listening...");
+
+	              // (Optional Debug) Print thresholds to serial monitor.
+	              char dbgMsg[64];
+	              snprintf(dbgMsg, sizeof(dbgMsg),"[Adaptive] Clap Thr: %lu, Noise: ~%d\r\n",
+	            	         currentClapThreshold,
+	            	         (int)thresholder.getNoiseFloor());
+	              HAL_UART_Transmit(&huart3, (uint8_t*)dbgMsg, strlen(dbgMsg), HAL_MAX_DELAY);
+
+	          }
+	      }
+
 	  //aufnahme test
 if(systemState==STATE_LISTENING){
 
+//	if(!isRecording && peak >SPEECHTHRESHHOLD&&(HAL_GetTick()-clapTime)>Clap_Cooldown){//two gets recognized immediately after clap
 
-if(!isRecording && peak >SPEECHTHRESHHOLD&&(HAL_GetTick()-clapTime)>Clap_Cooldown){//two gets recognized immediately after clap
+	// Erweiterung 3:
+	// Get the current, dynamically calculated speech threshold.
+	uint32_t currentSpeechThreshold = thresholder.getSpeechThreshold();
+	if(!isRecording && (uint32_t)peak  > currentSpeechThreshold && (HAL_GetTick()-clapTime)>Clap_Cooldown){
+
 		  recordStart = HAL_GetTick(); //start time
 		  snprintf(msg, sizeof(msg), "aufnahme begiinnt...%d",1);
 
@@ -405,7 +436,7 @@ if(!isRecording && peak >SPEECHTHRESHHOLD&&(HAL_GetTick()-clapTime)>Clap_Cooldow
 	  if(isFinished){
 		  isFinished=0;
 		   duration = HAL_GetTick()-recordStart;
-		   snprintf(msg, sizeof(msg), "duration: %ld \r\n", duration);
+		   snprintf(msg, sizeof(msg), "duration: %d \r\n", duration);
 		   	  HAL_UART_Transmit(&huart3, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
 
 		   	HAL_UART_Transmit(&huart3, (uint8_t*)("Feature extraction started\r\n"), strlen("Feature extraction started\r\n"), HAL_MAX_DELAY);
