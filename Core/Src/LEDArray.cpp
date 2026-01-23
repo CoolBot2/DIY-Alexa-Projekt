@@ -13,7 +13,7 @@ LEDArray::LEDArray(GPIO_TypeDef* port,uint16_t pins[], uint8_t count):port_(port
 		pins_[i]=pins[i];
 	}
 
-}
+}//fefefe
 void LEDArray::setnleds(int n){
 	if(n>count) n=count;
 	for(int i=0;i<count;i++){
