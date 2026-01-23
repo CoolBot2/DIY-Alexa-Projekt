@@ -42,8 +42,8 @@ const int totalBuffer = 16000;
 #define PRERECORD 4000
 
 //optimization variables (ms)
-#define CLAPTHRESHHOLD 70000
-#define SPEECHTHRESHHOLD 15000
+#define CLAPTHRESHHOLD 10000 // 80000 ohne dc filter /15000 with dc filter
+#define SPEECHTHRESHHOLD 500
 #define LISTEN_TIMEOUT_MS  60000
 #define Clap_Cooldown 500
 
@@ -54,18 +54,33 @@ volatile uint8_t isRecording=0;
 volatile uint8_t isFinished=0;
 volatile uint16_t recordIndex=0;
 volatile uint16_t preBufferIndex=0;
-volatile int32_t dc = 0;              // for dc offset
+
 int recordStart;
 int duration;
 int value;
-float mfccOut[MFCC_OUT_SIZE]; // result after typecast
 bool lockForever=0;
 bool isOn=0;
+int click_Count=0;
 //arrays
 uint16_t inputBuffer[I2S_BUF_SIZE*2]; // merge 2 consecutive values
 int32_t mergedFrame[I2S_BUF_SIZE/4]; // Why divide by 4?
 int32_t testbuffer[totalBuffer];
 int32_t preBuffer[PRERECORD];
+
+//bandpass
+#define FS_HZ     16000.0f //freq der aufnahme
+#define HP_CUT_HZ 200.0f     //hp grenze
+#define LP_CUT_HZ 3400.0f    // lp grenze
+
+
+float hp_a = 0.92446525f;//e^2pi*hp/fs_hz
+
+
+float lp_a = 0.26311163f;
+
+float hp_y = 0.0f, hp_x_prev = 0.0f;
+float lp_y = 0.0f;
+
 
 uint16_t pins[]={
 		GPIO_PIN_15,GPIO_PIN_11,GPIO_PIN_10,GPIO_PIN_9,GPIO_PIN_8,GPIO_PIN_6,GPIO_PIN_5,GPIO_PIN_4,GPIO_PIN_3,GPIO_PIN_1,
@@ -152,7 +167,20 @@ static void MX_I2C2_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+int32_t bandpass(int32_t x)
+{
+    // High-pass
+    // y[n] = a*(y[n-1] + x[n] - x[n-1])
+    float xf = (float)x;
+    hp_y = hp_a * (hp_y + xf - hp_x_prev);
+    hp_x_prev = xf;
 
+    // Low-pass
+    // y[n] = (1-a)*x[n] + a*y[n-1]
+    lp_y = (1.0f - lp_a) * hp_y + lp_a * lp_y;
+
+    return (int32_t)lp_y;
+}
 void testLEDBarWithPot(){
 
 HAL_ADC_Start(&hadc1);
@@ -183,6 +211,7 @@ Steckdose.aus();
 }
 void processHalfBuffer(uint16_t* buf)
 {
+	char msg[64];
     for (int i = 0; i < I2S_BUF_SIZE/4; ++i) {
 
         uint32_t hi = buf[4*i];
@@ -191,6 +220,16 @@ void processHalfBuffer(uint16_t* buf)
         uint32_t raw = (hi << 16) | lo;
         int32_t temp = (int32_t)raw;
         int32_t pcm = temp >> 14;
+
+        //dc offset remove (only testing)
+        static int32_t dc_offset = 0;
+        dc_offset = (dc_offset * 31 + pcm) >> 5;//equivqlent qnd fqster than dc_offset=0.93*dc_offset+0.03*pcm
+        pcm = pcm - dc_offset;
+
+        //bandpass
+        pcm = bandpass(pcm);
+//		   snprintf(msg, sizeof(msg), "pcm: %ld \r\n", pcm);
+//		   	  HAL_UART_Transmit(&huart3, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
 
 
 
@@ -241,7 +280,7 @@ int extract_features(){
 	float mfccInputFrame[MFCC_IN_SIZE]; // input frame of mfcc
 	q7_t mfccOutTmp[MFCC_OUT_SIZE]; // result of mfcc
 	int feature_counter = 0;
-	for (int i = 0; i <= 16000-800; i+=MFCC_STEP_SIZE, // problem !!!!!
+	for (int i = 0; i <= 16000-800; i+=MFCC_STEP_SIZE, //- inputsize fixed it
 	feature_counter++) {
 	for (int j = 0; j < MFCC_IN_SIZE; j++) {
 
@@ -255,7 +294,7 @@ int extract_features(){
 
 	kws->mMFCC[feature_counter][k] = (ai_float) mfccOutTmp[k];// !!!! PREPARE MFCC VALUES AS INPUT FOR NN
 	}
-	if (feature_counter >= 47) break;
+	if (feature_counter >= 47) break;// das NN expects 48 windows(frames)
 	}
 
 
@@ -271,6 +310,17 @@ int extract_features(){
 
 	return wordIndex;
 }
+int32_t calc_rms_q0(const int32_t* x, int n)//function to calculate rms of mergedframe
+{
+    int64_t acc = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t v = x[i];
+        acc += v * v;
+    }
+    int64_t mean = acc / n;
+    return (int32_t)sqrt((double)mean);
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -341,49 +391,54 @@ int main(void)
 
 	  char msg[64];
 
-	  int32_t minVal =  std::numeric_limits<int>::max();
-	  int32_t maxVal = std::numeric_limits<int>::min();
-	  int32_t peak;
-	  for (int i = 0; i < I2S_BUF_SIZE/4; ++i)
-	  {
-	      int32_t v = mergedFrame[i];
-	      if (v < minVal) minVal = v;
-	      if (v > maxVal) maxVal = v;
-
-	  }
-
-	  peak = maxVal - minVal; //amplitude
-
-
-	  if (peak < 0) peak = 0;
-
-
-//	  if (peak > 50000) {
-//		  peak = 50000;
+//	  int32_t minVal =  std::numeric_limits<int>::max();
+//	  int32_t maxVal = std::numeric_limits<int>::min();
+//	  int32_t peak;
+//	  for (int i = 0; i < I2S_BUF_SIZE/4; ++i)
+//	  {
+//	      int32_t v = mergedFrame[i];
+//	      if (v < minVal) minVal = v;
+//	      if (v > maxVal) maxVal = v;
 //
-//
-//	  } //can be optimized
+//	  }
 
 
-	  int leds = round( peak / 5000);             // 0…10 LEDs   1500
+//	  peak = maxVal - minVal; //amplitude
+
+	  int32_t rms_peak= calc_rms_q0(mergedFrame, I2S_BUF_SIZE/4);
+	  if (rms_peak < 0) rms_peak = 0;
+
+//500
+	  if (rms_peak > 10000) {
+
+		  snprintf(msg, sizeof(msg), "peak: %ld \r\n", rms_peak);
+		  	   	  HAL_UART_Transmit(&huart3, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
+
+	  } //can be optimized
+
+
+	  int leds = round( rms_peak / 1000);             // 0…10 LEDs   1500
 
 	  bar.setnleds(leds);
-	  if (systemState == STATE_IDLE && !lockForever) {
+	  if (systemState == STATE_IDLE ) {
 
-	      if (peak > CLAPTHRESHHOLD) {
+	      if (rms_peak > CLAPTHRESHHOLD) {
 
 	          systemState = STATE_LISTENING;
 	          clapTime=HAL_GetTick();
+		   	  isOn=0;
+	          LCD_Clear(&Display);
 	          LCD_Print(&Display, "Listening...");
 
 			   	HAL_UART_Transmit(&huart3, (uint8_t*)("CLap \r\n"), strlen("CLAP \r\n"), HAL_MAX_DELAY);
+
 	      }
 	  }
 	  //aufnahme test
 if(systemState==STATE_LISTENING){
 
 
-if(!isRecording && peak >SPEECHTHRESHHOLD&&(HAL_GetTick()-clapTime)>Clap_Cooldown){//two gets recognized immediately after clap
+if(!isRecording && rms_peak >SPEECHTHRESHHOLD&&(HAL_GetTick()-clapTime)>Clap_Cooldown){//two gets recognized immediately after clap
 		  recordStart = HAL_GetTick(); //start time
 		  snprintf(msg, sizeof(msg), "aufnahme begiinnt...%d",1);
 
@@ -412,29 +467,40 @@ if(!isRecording && peak >SPEECHTHRESHHOLD&&(HAL_GetTick()-clapTime)>Clap_Cooldow
 		   	  int wordIdx=extract_features();
 
 		   HAL_UART_Transmit(&huart3, (uint8_t*)("Feature extraction ended\r\n"), strlen("Feature extraction ended\r\n"), HAL_MAX_DELAY);
-		   	  if(wordIdx ==2){//on
-				   HAL_UART_Transmit(&huart3, (uint8_t*)("your mom gay"), strlen("your mom gay"), HAL_MAX_DELAY);
 
-
-		   		LCD_Clear(&Display);
-		   		LCD_Print(&Display, "1. Forever");
-		   		LCD_SetCursor(&Display, 1, 0);
-		   		LCD_Print(&Display, "2. 10 min");
-		   		isOn=true;
-
-		   	  }
-		   	  else if(wordIdx==3){//off
+		   	   if(wordIdx==3){//off always possible
 		   		  SteckdoseAus();
+		   		  lockForever=0;
+		   		  isOn=0;
+		   		LCD_Clear(&Display);
+		   		LCD_Print(&Display, "turning off...");
+		   		HAL_Delay(3000);
+		   		LCD_Clear(&Display);
+		   		systemState=STATE_IDLE;
+		   		continue;
 		   	  }
-		   	  else if(wordIdx==4 && isOn){
+			   	  if(wordIdx ==2){//on
+					   HAL_UART_Transmit(&huart3, (uint8_t*)("your mom gay"), strlen("your mom gay"), HAL_MAX_DELAY);
+
+
+			   		LCD_Clear(&Display);
+			   		LCD_Print(&Display, "1. Forever");
+			   		LCD_SetCursor(&Display, 1, 0);
+			   		LCD_Print(&Display, "2. 10 min");
+			   		isOn=true;
+
+
+			   	  }
+		   	  else if(wordIdx==4 && isOn){//one
 		   		LCD_Clear(&Display);
 		   		LCD_Print(&Display, "1. Forever");
 		   		SteckdoseEin();
 		   		lockForever=1;
 		   		systemState=STATE_IDLE;//konnte problematisch sein
+		   		isOn=0;
 
 		   	  }
-		   	  else if(wordIdx==5 && isOn){
+		   	  else if(wordIdx==5 && isOn){//two
 		   		LCD_Clear(&Display);
 		   	    LCD_Print(&Display, "2. 10 min");
 		   	    HAL_Delay(60000);
